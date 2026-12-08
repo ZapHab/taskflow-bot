@@ -16,6 +16,7 @@ Author: Eduard
 License: MIT
 """
 
+import html
 import json
 import logging
 import sqlite3
@@ -84,6 +85,17 @@ def init_db() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_remind ON tasks(remind_at)"
         )
+        # Migration: track delivery attempts so a failing reminder
+        # does not retry forever.
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+        }
+        if "remind_attempts" not in cols:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN remind_attempts "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -179,7 +191,7 @@ def cmd_add(message: types.Message) -> None:
     log.info("task #%s added by %s", task_id, message.from_user.id)
     bot.reply_to(
         message,
-        f"✅ Задача #{task_id} добавлена:\n<i>{task_text}</i>\n\n"
+        f"✅ Задача #{task_id} добавлена:\n<i>{html.escape(task_text)}</i>\n\n"
         f"Закрой её командой <code>/done {task_id}</code>",
     )
 
@@ -202,7 +214,7 @@ def cmd_list(message: types.Message) -> None:
         remind = ""
         if r["remind_at"]:
             remind = f"  ⏰ {r['remind_at'][:16].replace('T', ' ')}"
-        lines.append(f"<b>#{r['id']}</b> — {r['text']}{remind}")
+        lines.append(f"<b>#{r['id']}</b> — {html.escape(r['text'])}{remind}")
 
     bot.reply_to(message, "\n".join(lines))
 
@@ -283,13 +295,16 @@ def cmd_remind(message: types.Message) -> None:
     bot.reply_to(
         message,
         f"⏰ Напоминание #{task_id} установлено на "
-        f"<b>{remind_at.strftime('%d.%m %H:%M')}</b>:\n<i>{task_text}</i>",
+        f"<b>{remind_at.strftime('%d.%m %H:%M')}</b>:\n<i>{html.escape(task_text)}</i>",
     )
 
 
 # ---------------------------------------------------------------------------
 # Reminder engine (background thread)
 # ---------------------------------------------------------------------------
+
+MAX_REMIND_ATTEMPTS = 3
+REMIND_RETRY_DELAY = timedelta(minutes=5)
 
 
 def reminder_loop() -> None:
@@ -300,7 +315,7 @@ def reminder_loop() -> None:
             now = datetime.now().isoformat()
             with get_db() as conn:
                 due = conn.execute(
-                    "SELECT id, user_id, text FROM tasks "
+                    "SELECT id, user_id, text, remind_attempts FROM tasks "
                     "WHERE done = 0 AND remind_at IS NOT NULL AND remind_at <= ?",
                     (now,),
                 ).fetchall()
@@ -309,16 +324,42 @@ def reminder_loop() -> None:
                 try:
                     bot.send_message(
                         row["user_id"],
-                        f"⏰ <b>Напоминание #{row['id']}</b>\n{row['text']}",
+                        f"⏰ <b>Напоминание #{row['id']}</b>\n"
+                        f"{html.escape(row['text'])}",
                     )
                     with get_db() as conn:
                         conn.execute(
-                            "UPDATE tasks SET remind_at = NULL WHERE id = ?",
+                            "UPDATE tasks SET remind_at = NULL, "
+                            "remind_attempts = 0 WHERE id = ?",
                             (row["id"],),
                         )
                     log.info("reminder #%s sent", row["id"])
                 except Exception as exc:  # noqa: BLE001 - keep the loop alive
-                    log.warning("failed to send reminder #%s: %s", row["id"], exc)
+                    attempts = (row["remind_attempts"] or 0) + 1
+                    if attempts >= MAX_REMIND_ATTEMPTS:
+                        with get_db() as conn:
+                            conn.execute(
+                                "UPDATE tasks SET remind_at = NULL, "
+                                "remind_attempts = 0 WHERE id = ?",
+                                (row["id"],),
+                            )
+                        log.error(
+                            "reminder #%s dropped after %s failed attempts: %s",
+                            row["id"], attempts, exc,
+                        )
+                    else:
+                        # Back off instead of retrying every 20 seconds forever.
+                        retry_at = (datetime.now() + REMIND_RETRY_DELAY).isoformat()
+                        with get_db() as conn:
+                            conn.execute(
+                                "UPDATE tasks SET remind_attempts = ?, "
+                                "remind_at = ? WHERE id = ?",
+                                (attempts, retry_at, row["id"]),
+                            )
+                        log.warning(
+                            "failed to send reminder #%s (attempt %s/%s): %s",
+                            row["id"], attempts, MAX_REMIND_ATTEMPTS, exc,
+                        )
         except Exception as exc:  # noqa: BLE001
             log.error("reminder loop error: %s", exc)
 

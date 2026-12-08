@@ -34,7 +34,7 @@ demonstrating clean Python, SQLite storage and background scheduling.
 ## 🚀 Quick start
 
 ```bash
-git clone https://github.com/pedrosin/taskflow-bot.git
+git clone https://github.com/ZapHab/taskflow-bot.git
 cd taskflow-bot
 
 python -m venv .venv
